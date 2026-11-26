@@ -1,0 +1,1474 @@
+#!/usr/bin/env python3
+"""gpool — shared GPU node pool for the team.
+
+Leases GPUs on Slurm-held nodes through a shared state file on NFS.
+Every request / grant / release / reclaim is appended to events.jsonl.
+
+Leases have no fixed duration. A lease lives while its GPUs are in use and
+is reclaimed after its GPUs have been idle (no VRAM in use) for a while.
+Fair share: when GPUs run short, users below their share go first, then the
+users with the fewest recent GPU-hours; a request that has waited long goes
+first whatever its size. The first whole-node request that does not fit (or
+partial one that has waited long) holds the GPUs that free up first; later
+requests may use those only if their -t ends before it can start. Leases above
+the share ("borrowed") are flagged YIELD once past their -t and reclaimed as
+soon as they go idle between steps.
+
+Run `gpool -h` or read ../skill/SKILL.md.
+"""
+import argparse
+import csv
+import errno
+import fcntl
+import io
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+POOL_DIR = os.environ.get("GPOOL_DIR") or os.path.dirname(HERE)
+CFG_F = os.path.join(POOL_DIR, "config.json")
+STATE_F = os.path.join(POOL_DIR, "state.json")
+EVENTS_F = os.path.join(POOL_DIR, "events.jsonl")
+LOCK_F = os.path.join(POOL_DIR, ".lock")
+
+DEFAULTS = {
+    "node_prefix": "pit2-p03-",
+    "gpus_per_node": 8,
+    "idle_release_min": 30,   # lease whose GPUs hold no memory this long is reclaimed
+    "yield_idle_min": 10,     # ...this long if the lease is borrowed and others are waiting
+    "yield_max_min": 60,      # YIELD ignored this long -> user gets no new grants until resolved
+    "stale_compute_h": 2,     # VRAM held but 0% GPU activity this long -> flagged "stale?" (info)
+    "scan_interval_s": 300,   # how often (piggy-backed on any gpool call) nodes are probed
+    "scan_interval_busy_s": 60,  # ...when someone is waiting
+    "waiter_stale_s": 120,    # a --wait request without heartbeat this long is dropped
+    "age_first_min": 30,      # a request waiting this long goes first (oldest first), whatever its share or size
+    "default_est_h": 1,       # leases without -t, or past it, are expected to run this much longer
+    "est_max_h": 4,           # multi-node requests must give -t, at most this (extend with touch -t)
+    "overrun_charge": 2,      # time a lease runs past its -t counts this many times in the user's GPU-hours
+    "yield_grace_min": 15,    # a borrowed lease is not flagged YIELD until this long past its -t
+    "busy_vram_mb": 2048,     # VRAM above this on a GPU = in use
+    "busy_mark_min": 20,      # how long an untracked-busy GPU stays out of the pool
+    "usage_half_life_h": 24,  # decay of past GPU-hours, which order requests within a share class
+    "hold_cache_s": 0,        # re-read squeue on every call (it takes ~40ms)
+    "team": [],               # slurm users; any node running a job of theirs joins the pool automatically
+    "nodes": {},              # overrides only: short name -> {"state": reserved|excluded, "note": ""}
+}
+PRIO = {"p0": -1, "high": 0, "normal": 1, "low": 2}
+# p0: emergency. Must be announced to everyone in the "MLSE Performance Optimization Team" group first (--announced records where/when).
+# A waiting p0 request goes before every other request, holds back all other grants until it fits,
+# and flags every borrowed lease YIELD. Running work is still never killed.
+NO_SLURM = os.environ.get("GPOOL_NO_SLURM") == "1"   # testing
+NO_CHECK = os.environ.get("GPOOL_NO_CHECK") == "1"   # testing: every GPU idle
+FAKE_PROBE = os.environ.get("GPOOL_FAKE_PROBE")      # testing: json {node: {gpu: [vram_mb, gfx%]}}
+
+
+# ---------------------------------------------------------------- utilities
+def die(msg, code=1):
+    print("gpool: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def me():
+    u = os.environ.get("GPOOL_USER") or os.environ.get("USER") or ""
+    if not u:
+        import pwd
+        u = pwd.getpwuid(os.getuid()).pw_name
+    return u.split("@")[0]
+
+
+def who():
+    return os.environ.get("GPOOL_WHO") or "%s:%d" % (socket.gethostname(), os.getppid())
+
+
+def parse_dur(s):
+    s = s.strip().lower()
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return int(float(s) * 3600)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", s)
+    if not parts or "".join(a + b for a, b in parts) != s.replace(" ", ""):
+        die("bad duration %r (use e.g. 30m, 2h, 1h30m)" % s)
+    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return int(sum(float(a) * mult[b] for a, b in parts))
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    neg = sec < 0
+    sec = abs(sec)
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    s = ("%dd%02dh" % (d, h)) if d else ("%dh%02dm" % (h, m)) if h else ("%dm" % m)
+    return "-" + s if neg else s
+
+
+def fmt_t(ts):
+    return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+def gpu_str(gpus):
+    gpus = sorted(gpus)
+    if gpus and gpus == list(range(gpus[0], gpus[-1] + 1)) and len(gpus) > 1:
+        return "%d-%d" % (gpus[0], gpus[-1])
+    return ",".join(map(str, gpus))
+
+
+def short_node(n, cfg):
+    n = n.strip()
+    if n.startswith(cfg["node_prefix"]):
+        n = n[len(cfg["node_prefix"]):]
+    if re.fullmatch(r"\d+", n):
+        n = "g%02d" % int(n)
+    return n
+
+
+def host(n, cfg):
+    return cfg["node_prefix"] + n
+
+
+def where(alloc):
+    return ", ".join("%s:%s" % (a["node"], gpu_str(a["gpus"])) for a in alloc)
+
+
+def expand_hostlist(nl):
+    out = []
+    for part in re.findall(r"[^,\[]+(?:\[[^\]]*\])?[^,]*", nl or ""):
+        m = re.match(r"(.*)\[(.*)\](.*)$", part)
+        if not m:
+            out.append(part)
+            continue
+        pre, body, suf = m.groups()
+        for r in body.split(","):
+            if "-" in r:
+                a, b = r.split("-")
+                out += ["%s%0*d%s" % (pre, len(a), i, suf) for i in range(int(a), int(b) + 1)]
+            else:
+                out.append(pre + r + suf)
+    return out
+
+
+# ---------------------------------------------------------------- storage
+def load_cfg():
+    try:
+        with open(CFG_F) as f:
+            c = json.load(f)
+    except FileNotFoundError:
+        die("no pool at %s (config.json missing)" % POOL_DIR)
+    for k, v in DEFAULTS.items():
+        c.setdefault(k, v)
+    return c
+
+
+def write_json(path, obj):
+    tmp = "%s.tmp.%s.%d" % (path, socket.gethostname(), os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, 0o666)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def load_state():
+    st = {"leases": {}, "queue": {}, "marks": {}, "usage": {}, "last_node": {},
+          "holds": None, "last_scan": 0}
+    try:
+        with open(STATE_F) as f:
+            st.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    return st
+
+
+@contextmanager
+def locked(timeout=90):
+    fd = os.open(LOCK_F, os.O_RDWR | os.O_CREAT, 0o666)
+    t0 = time.time()
+    try:
+        while True:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.time() - t0 > timeout:
+                    die("could not lock %s for %ds" % (LOCK_F, timeout))
+                time.sleep(0.2)
+        yield
+    finally:
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+class Txn:
+    """Locked read-modify-write of state.json with buffered events."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.evs = []
+
+    def __enter__(self):
+        self._lk = locked()
+        self._lk.__enter__()
+        self.st = load_state()
+        self.now = time.time()
+        return self
+
+    def ev(self, kind, **kw):
+        e = {"ts": self.now, "time": time.strftime("%F %T", time.localtime(self.now)),
+             "ev": kind, "by": me(), "host": socket.gethostname()}
+        e.update(kw)
+        self.evs.append(e)
+
+    def __exit__(self, et, e, tb):
+        try:
+            if et is None:
+                write_json(STATE_F, self.st)
+                if self.evs:
+                    new = not os.path.exists(EVENTS_F)
+                    with open(EVENTS_F, "a") as f:
+                        for x in self.evs:
+                            f.write(json.dumps(x, sort_keys=True) + "\n")
+                    if new:
+                        try:
+                            os.chmod(EVENTS_F, 0o666)
+                        except OSError:
+                            pass
+        finally:
+            self._lk.__exit__(et, e, tb)
+        return False
+
+
+# ---------------------------------------------------------------- slurm holds
+def query_holds(cfg):
+    """node -> {user, job, name, end, succ} for RUNNING jobs of team users."""
+    if NO_SLURM or not cfg["team"]:
+        return None
+    try:
+        r = subprocess.run(["squeue", "-h", "-t", "R,PD", "-o", "%i|%j|%u|%T|%e|%N|%r"],
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    team = set(cfg["team"])
+    running, pend = [], []
+    foreign = set()
+    for line in r.stdout.splitlines():
+        p = line.split("|")
+        if len(p) < 7:
+            continue
+        if p[2] not in team:
+            if p[3] == "RUNNING":
+                foreign |= {short_node(h, cfg) for h in expand_hostlist(p[5])}
+            continue
+        jid, name, user, state, end, nl, reason = p[:7]
+        if state == "RUNNING":
+            running.append((jid, name, user, end, nl))
+        else:
+            pend.append((user, name))
+    nodes = {}
+    for jid, name, user, end, nl in running:
+        try:
+            end_ts = time.mktime(time.strptime(end, "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            end_ts = None
+        for h in expand_hostlist(nl):
+            n = short_node(h, cfg)
+            succ = any(pu == user and (pn == name or re.search(r"(^|[^0-9a-z])%s($|[^0-9])" % n, pn))
+                       for pu, pn in pend)
+            info = {"user": user.split("@")[0], "job": jid, "name": name, "end": end_ts, "succ": succ}
+            cur = nodes.get(n)
+            if cur is None or (info["succ"], info["end"] or 0) > (cur["succ"], cur["end"] or 0):
+                nodes[n] = info
+    for n in nodes:
+        nodes[n]["shared"] = n in foreign
+    return {"ts": time.time(), "nodes": nodes}
+
+
+def maybe_refresh_holds(cfg, force=False):
+    """Run squeue outside the lock if the cached hold info is old."""
+    h = load_state().get("holds")
+    if not force and h and time.time() - h.get("ts", 0) < cfg["hold_cache_s"]:
+        return None
+    return query_holds(cfg)
+
+
+# ---------------------------------------------------------------- GPU probes
+def probe(node, cfg, timeout=25):
+    """{gpu: (used_vram_MB, gfx_activity_%)} via amd-smi over ssh, or None if unreachable."""
+    if FAKE_PROBE:
+        d = json.load(open(FAKE_PROBE)).get(node)
+        if d is None:
+            return {i: (0, 0) for i in range(cfg["gpus_per_node"])}
+        return {int(k): tuple(v) for k, v in d.items()}
+    if NO_CHECK:
+        return {i: (0, 0) for i in range(cfg["gpus_per_node"])}
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+           "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR",
+           host(node, cfg), "amd-smi metric -u -m --csv"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    rows = list(csv.reader(io.StringIO(r.stdout)))
+    rows = [x for x in rows if x]
+    if not rows or "gpu" not in rows[0] or "used_vram" not in rows[0]:
+        return None
+    hdr = rows[0]
+    gi, vi = hdr.index("gpu"), hdr.index("used_vram")
+    ai = hdr.index("gfx_activity") if "gfx_activity" in hdr else None
+    out = {}
+    for p in rows[1:]:
+        try:
+            act = 0
+            if ai is not None:
+                try:
+                    act = int(float(p[ai]))
+                except ValueError:
+                    act = 0
+            out[int(p[gi])] = (int(float(p[vi])), act)
+        except (ValueError, IndexError):
+            pass
+    return out or None
+
+
+def probe_many(nodes, cfg):
+    nodes = sorted(set(nodes))
+    if not nodes:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
+        return dict(zip(nodes, ex.map(lambda n: probe(n, cfg), nodes)))
+
+
+def busy_gpus(pr, gpus, cfg):
+    return [g for g in gpus if pr.get(g, (0, 0))[0] > cfg["busy_vram_mb"]]
+
+
+def busy_info(pr, gpus):
+    return "untracked use on GPU %s, up to %dGB" % (gpu_str(gpus), max(pr[g][0] for g in gpus) // 1024)
+
+
+# ---------------------------------------------------------------- core model
+def gpn(cfg):
+    return cfg["gpus_per_node"]
+
+
+def pool_nodes(cfg, st):
+    """Every node the pool knows about right now: team-held nodes (auto, from squeue),
+    nodes with config overrides, and nodes that still carry leases."""
+    h = st.get("holds")
+    ns = set(h["nodes"]) if h else {n for n, m in cfg["nodes"].items() if m.get("state", "active") == "active"}
+    ns |= set(cfg["nodes"])
+    ns |= {al["node"] for L in st["leases"].values() for al in L["alloc"]}
+    return sorted(ns)
+
+
+def node_block_reason(cfg, st, n):
+    meta = cfg["nodes"].get(n) or {}
+    state = meta.get("state", "active")
+    if state != "active":
+        return state
+    h = st.get("holds")
+    if h:
+        hi = h["nodes"].get(n)
+        if hi is None:
+            return "nohold"
+        if hi.get("shared"):
+            return "shared"
+    elif n not in cfg["nodes"]:
+        return "nohold"
+    return None
+
+
+def marked(st, n, now):
+    m = st["marks"].get(n)
+    return set(m["gpus"]) if m and m["until"] > now else set()
+
+
+def free_map(cfg, st, now):
+    free = {}
+    for n in pool_nodes(cfg, st):
+        if not node_block_reason(cfg, st, n):
+            free[n] = set(range(gpn(cfg))) - marked(st, n, now)
+    for L in st["leases"].values():
+        for a in L["alloc"]:
+            if a["node"] in free:
+                free[a["node"]] -= set(a["gpus"])
+    return free
+
+
+def capacity(cfg, st, now):
+    slots = set()
+    for n in pool_nodes(cfg, st):
+        if not node_block_reason(cfg, st, n):
+            mk = marked(st, n, now)
+            slots |= {(n, g) for g in range(gpn(cfg)) if g not in mk}
+    for L in st["leases"].values():
+        for a in L["alloc"]:
+            slots |= {(a["node"], g) for g in a["gpus"]}
+    return len(slots)
+
+
+def held_by_user(st):
+    h = {}
+    for L in st["leases"].values():
+        h[L["user"]] = h.get(L["user"], 0) + L["gpus"]
+    return h
+
+
+def waiting(st):
+    return [R for R in st["queue"].values() if not R.get("lease")]
+
+
+def fair_share(cfg, st, now):
+    users = {L["user"] for L in st["leases"].values()} | {R["user"] for R in waiting(st)}
+    cap = capacity(cfg, st, now)
+    return max(gpn(cfg), cap / max(1, len(users))), len(users), cap
+
+
+def usage(cfg, st, u, now):
+    e = st["usage"].get(u)
+    if not e:
+        return 0.0
+    return e["v"] * 0.5 ** ((now - e["ts"]) / (cfg["usage_half_life_h"] * 3600))
+
+
+def add_usage(cfg, st, u, gpu_h, now):
+    st["usage"][u] = {"v": usage(cfg, st, u, now) + gpu_h, "ts": now}
+
+
+def req_gpus(R):
+    return R["n"] * R["g"]
+
+
+def is_borrow(R, held, S):
+    if R["prio"] == "p0":
+        return False
+    return R["prio"] == "low" or held + req_gpus(R) > S + 1e-9
+
+
+def aged(cfg, R, now):
+    return R["prio"] not in ("p0", "low") and now - R["ts"] >= cfg["age_first_min"] * 60
+
+
+def charge(cfg, st, u, now):
+    """GPU-hours that order a user's requests within a share class: recent usage plus running leases,
+    each counted up to its -t (default_est_h without one); time past -t counts overrun_charge times."""
+    c = usage(cfg, st, u, now)
+    for L in st["leases"].values():
+        if L["user"] == u:
+            plan = L.get("est_end") or L["start"] + cfg["default_est_h"] * 3600
+            over = max(0, now - L["est_end"]) if L.get("est_end") else 0
+            c += L["gpus"] * (max(now, plan) - L["start"] + over * (cfg["overrun_charge"] - 1)) / 3600
+    return c
+
+
+def queue_key(cfg, st, now, R, held, S):
+    """p0; then requests waiting over age_first_min, oldest first; then in-share before borrow,
+    priority, GPU-hour charge, arrival."""
+    if aged(cfg, R, now):
+        return (1, False, 0, 0.0, R["ts"])
+    return (0 if R["prio"] == "p0" else 2, is_borrow(R, held.get(R["user"], 0), S), PRIO[R["prio"]],
+            charge(cfg, st, R["user"], now), R["ts"])
+
+
+def queue_order(cfg, st, now):
+    S, _, _ = fair_share(cfg, st, now)
+    held = held_by_user(st)
+    return sorted(waiting(st), key=lambda R: queue_key(cfg, st, now, R, held, S))
+
+
+def fit(cfg, st, R, free):
+    G = gpn(cfg)
+    want = R.get("want") or []
+    cands = [n for n in sorted(free) if not want or n in want]
+    last = st["last_node"].get(R["user"])
+    if R["n"] == 1 and R["g"] < G:
+        ok = [n for n in cands if len(free[n]) >= R["g"]]
+        if not ok:
+            return None
+        ok.sort(key=lambda n: (len(free[n]), n != last, n))  # pack partial nodes first
+        n = ok[0]
+        return [{"node": n, "gpus": sorted(free[n])[:R["g"]]}]
+    ok = [n for n in cands if len(free[n]) == G]
+    if len(ok) < R["n"]:
+        return None
+    ok.sort(key=lambda n: (n != last, n))
+    return [{"node": n, "gpus": list(range(G))} for n in ok[:R["n"]]]
+
+
+def expected_end(cfg, L, now):
+    """When a lease should end: at its -t; without one, or once past it, default_est_h from now."""
+    e = L.get("est_end")
+    return e if e and e > now else now + cfg["default_est_h"] * 3600
+
+
+def reservation(cfg, st, R, free, now):
+    """What R holds, the first request in queue order that doesn't fit (whole nodes, or partial and aged):
+    the node(s) where it can start earliest by the -t of the leases there, preferring those where the
+    hold leaves the fewest GPU-hours unused meanwhile. {"req", "nodes", "until"}, or None if R can never fit."""
+    ends = {}
+    for L in st["leases"].values():
+        e = expected_end(cfg, L, now)
+        for al in L["alloc"]:
+            ends.setdefault(al["node"], []).extend([e] * len(al["gpus"]))
+    unknown = now + cfg["default_est_h"] * 3600   # GPUs busy without a lease
+    when, busy = {}, {}
+    for n in free:
+        if R.get("want") and n not in R["want"]:
+            continue
+        busy[n] = sorted(ends.get(n, []) + [unknown] * len(marked(st, n, now)))
+        need = R["g"] - len(free[n])
+        if need <= len(busy[n]):
+            when[n] = busy[n][need - 1] if need > 0 else now
+    if len(when) < R["n"]:
+        return None
+    until = sorted(when.values())[R["n"] - 1]
+
+    def unused(n):
+        return len(free[n]) * (until - now) + sum(until - t for t in busy[n] if t < until)
+
+    nodes = sorted((n for n in when if when[n] <= until), key=lambda n: (unused(n), n))
+    return {"req": R["id"], "nodes": nodes[:R["n"]], "until": until}
+
+
+def end_lease(T, L, reason, note=""):
+    cfg, st, now = T.cfg, T.st, T.now
+    used = reason not in ("rollback-busy", "rollback-down", "abandoned")
+    end = now
+    if reason == "idle-reclaim" and L.get("idle_since"):
+        end = max(L["start"], L["idle_since"])   # don't bill the idle tail... to usage
+    gpu_h = L["gpus"] * max(0, end - L["start"]) / 3600 if used else 0.0
+    over_h = max(0, end - L["est_end"]) / 3600 if gpu_h and L.get("est_end") else 0.0
+    if gpu_h:
+        add_usage(cfg, st, L["user"], gpu_h + L["gpus"] * over_h * (cfg["overrun_charge"] - 1), now)
+    st["last_node"][L["user"]] = L["alloc"][0]["node"]
+    st["leases"].pop(L["id"], None)
+    for R in st["queue"].values():
+        if R.get("lease") == L["id"]:
+            R["lease"] = None
+    T.ev(reason, lease=L["id"], user=L["user"], alloc=L["alloc"], gpus=L["gpus"],
+         purpose=L["purpose"], held_h=round((now - L["start"]) / 3600, 3),
+         gpu_h=round(gpu_h, 3), note=note, **({"over_h": round(over_h, 2)} if over_h >= 0.01 else {}))
+
+
+def lease_flags(cfg, st, now):
+    """lease id -> {'borrowed', 'yield', 'idle_s', 'stale'}."""
+    S, _, _ = fair_share(cfg, st, now)
+    per_user = {}
+    for L in st["leases"].values():
+        per_user.setdefault(L["user"], []).append(L)
+    borrowed = {}
+    for u, ls in per_user.items():
+        acc = 0
+        for L in sorted(ls, key=lambda x: (x.get("prio") != "p0", x.get("prio") == "low", x["start"])):
+            if L.get("prio") == "p0":
+                borrowed[L["id"]] = False   # p0 leases never count as borrowed, never YIELD
+                continue
+            acc += L["gpus"]
+            borrowed[L["id"]] = L.get("prio") == "low" or acc > S + 1e-9
+    held = held_by_user(st)
+    starving = any(not is_borrow(R, held.get(R["user"], 0), S) for R in waiting(st))  # incl. any p0
+    p0_waiting = any(R["prio"] == "p0" for R in waiting(st))
+    out = {}
+    for L in st["leases"].values():
+        b = borrowed[L["id"]]
+        # a lease still within its own -t (plus grace) is not asked to yield, unless a p0 waits
+        within = L.get("est_end") and now < L["est_end"] + cfg["yield_grace_min"] * 60 and not p0_waiting
+        idle_s = now - max(L["idle_since"], L.get("touched", 0)) if L.get("idle_since") else 0
+        stale = (not L.get("idle_since") and L.get("compute_idle_since")
+                 and now - L["compute_idle_since"] > cfg["stale_compute_h"] * 3600)
+        out[L["id"]] = {"borrowed": b, "yield": b and starving and not within, "idle_s": max(0, idle_s),
+                        "stale": bool(stale)}
+    return out
+
+
+def blocked_users(cfg, st, now):
+    """Users ignoring a YIELD for too long get no new grants."""
+    return {L["user"] for L in st["leases"].values()
+            if L.get("yield_since") and now - L["yield_since"] > cfg["yield_max_min"] * 60}
+
+
+def schedule(T, fresh_holds=None):
+    cfg, st, now = T.cfg, T.st, T.now
+    if fresh_holds is not None:
+        old = st.get("holds") or {"nodes": {}}
+        st["holds"] = fresh_holds
+        for n in sorted(set(old["nodes"]) | set(fresh_holds["nodes"])):
+            was = n in old["nodes"] and not old["nodes"][n].get("shared")
+            now_in = n in fresh_holds["nodes"] and not fresh_holds["nodes"][n].get("shared")
+            if now_in and not was:
+                hi = fresh_holds["nodes"][n]
+                T.ev("pool-join", node=n, note="held by %s job %s (%s)" % (hi["user"], hi["job"], hi["name"]))
+            elif was and not now_in:
+                why = "shares the node with a non-team job" if n in fresh_holds["nodes"] else "team job ended"
+                T.ev("pool-leave", node=n, note=why)
+    # grants nobody picked up
+    for L in list(st["leases"].values()):
+        if not L.get("picked"):
+            R = st["queue"].get(L.get("req"))
+            if R is None or now - R["hb"] > cfg["waiter_stale_s"]:
+                end_lease(T, L, "abandoned")
+    # stale waiters
+    for R in list(st["queue"].values()):
+        if now - R["hb"] > cfg["waiter_stale_s"]:
+            if R.get("lease") and R["lease"] in st["leases"]:
+                end_lease(T, st["leases"][R["lease"]], "abandoned")
+            st["queue"].pop(R["id"], None)
+            T.ev("dequeue", req=R["id"], user=R["user"], note="waiter stopped polling")
+    for n, m in list(st["marks"].items()):
+        if m["until"] <= now:
+            st["marks"].pop(n)
+    for rid, x in list(st.get("superseded", {}).items()):
+        if now - x["ts"] > 86400:
+            st["superseded"].pop(rid)
+    # grant in queue order; the first whole-node (or aged partial) request that doesn't fit holds the
+    # GPUs that free up first for it
+    free = free_map(cfg, st, now)
+    S, _, _ = fair_share(cfg, st, now)
+    held = held_by_user(st)
+    blocked_u = blocked_users(cfg, st, now)
+    pending = [R for R in waiting(st) if R["user"] not in blocked_u or R["prio"] == "p0"]
+    resv = None
+    p0_blocked = False   # a p0 that doesn't fit yet: nobody else is granted until it does
+    while pending:
+        pending.sort(key=lambda R: queue_key(cfg, st, now, R, held, S))
+        progressed = False
+        for R in pending:
+            p0 = R["prio"] == "p0"
+            if p0_blocked and not p0:
+                continue
+            if p0 or resv is None:
+                alloc = fit(cfg, st, R, free)
+            else:
+                alloc = fit(cfg, st, R, {n: f for n, f in free.items() if n not in resv["nodes"]})
+                if alloc is None and R.get("est") and now + R["est"] <= resv["fill"]:
+                    alloc = fit(cfg, st, R, free)
+            if alloc is None:
+                if p0:
+                    p0_blocked = True
+                elif resv is None and (R["g"] == gpn(cfg) or aged(cfg, R, now)):
+                    resv = reservation(cfg, st, R, free, now)
+                    if resv:
+                        # Others on the held nodes must end by the earliest start this hold has had:
+                        # a lease without -t (re-estimated at +1h on every call) or a touch -t may
+                        # delay the hold, but must not open more room on its nodes.
+                        prev = st.get("resv") or {}
+                        resv["fill"] = (min(resv["until"], prev.get("fill", prev["until"]))
+                                        if prev.get("req") == resv["req"] else resv["until"])
+                continue
+            borrow = is_borrow(R, held.get(R["user"], 0), S)
+            lid = "L" + uuid.uuid4().hex[:6]
+            L = {"id": lid, "user": R["user"], "who": R["who"], "alloc": alloc, "gpus": req_gpus(R),
+                 "purpose": R["purpose"], "prio": R["prio"], "start": now, "req": R["id"],
+                 "picked": False, "borrow_at_grant": borrow}
+            if R.get("est"):
+                L["est_end"] = now + R["est"]
+            if R.get("announced"):
+                L["announced"] = R["announced"]
+            st["leases"][lid] = L
+            R["lease"] = lid
+            for a in alloc:
+                free[a["node"]] -= set(a["gpus"])
+            held[R["user"]] = held.get(R["user"], 0) + L["gpus"]
+            T.ev("grant", lease=lid, user=R["user"], who=R["who"], alloc=alloc, gpus=L["gpus"],
+                 purpose=R["purpose"], prio=R["prio"], borrowed=borrow,
+                 est_h=round(R["est"] / 3600, 2) if R.get("est") else None,
+                 waited_s=int(now - R["ts"]), announced=R.get("announced"))
+            pending.remove(R)
+            progressed = True
+            break
+        if not progressed:
+            break
+    if resv:
+        st["resv"] = resv
+    else:
+        st.pop("resv", None)
+    # YIELD bookkeeping
+    flags = lease_flags(cfg, st, now)
+    for L in st["leases"].values():
+        if flags[L["id"]]["yield"]:
+            if not L.get("yield_since"):
+                L["yield_since"] = now
+                T.ev("yield", lease=L["id"], user=L["user"], alloc=L["alloc"], purpose=L["purpose"])
+            elif now - L["yield_since"] > cfg["yield_max_min"] * 60 and not L.get("yield_ignored"):
+                L["yield_ignored"] = True
+                T.ev("yield-ignored", lease=L["id"], user=L["user"], alloc=L["alloc"],
+                     note="no new grants for this user until the lease is released")
+        else:
+            L.pop("yield_since", None)
+            L.pop("yield_ignored", None)
+
+
+def mark_busy(T, node, gpus, info):
+    gs = set(gpus) | marked(T.st, node, T.now)
+    T.st["marks"][node] = {"gpus": sorted(gs), "until": T.now + T.cfg["busy_mark_min"] * 60,
+                           "info": info, "seen": T.now}
+
+
+def apply_probes(T, probes):
+    """Update lease activity / untracked-use marks from probe results; reclaim idle leases."""
+    cfg, st, now = T.cfg, T.st, T.now
+    flags = lease_flags(cfg, st, now)
+    leased = {}
+    for L in st["leases"].values():
+        for al in L["alloc"]:
+            for g in al["gpus"]:
+                leased[(al["node"], g)] = L
+    seen_ok = set()
+    for n, pr in probes.items():
+        if pr is None:
+            free_gpus = [g for g in range(gpn(cfg)) if (n, g) not in leased]
+            if free_gpus:
+                mark_busy(T, n, free_gpus, "ssh/amd-smi failed")
+            T.ev("unreachable", node=n)
+            continue
+        seen_ok.add(n)
+        busy = [g for g in busy_gpus(pr, range(gpn(cfg)), cfg) if (n, g) not in leased]
+        if busy:
+            info = busy_info(pr, busy)
+            prev = st["marks"].get(n)
+            if not prev or set(prev["gpus"]) != set(busy) or prev.get("info", "").startswith("ssh"):
+                T.ev("busy", node=n, gpus=busy, note=info)
+            st["marks"][n] = {"gpus": busy, "until": now + cfg["busy_mark_min"] * 60,
+                              "info": info, "seen": now}
+        else:
+            st["marks"].pop(n, None)
+    for L in list(st["leases"].values()):
+        nodes = [al["node"] for al in L["alloc"]]
+        if not L.get("picked") or not all(n in seen_ok for n in nodes):
+            continue
+        in_use = any(busy_gpus(probes[al["node"]], al["gpus"], cfg) for al in L["alloc"])
+        computing = any(probes[al["node"]][g][1] > 0 for al in L["alloc"] for g in al["gpus"]
+                        if g in probes[al["node"]])
+        L["last_probe"] = now
+        if in_use:
+            L.pop("idle_since", None)
+            if computing:
+                L.pop("compute_idle_since", None)
+            else:
+                L.setdefault("compute_idle_since", now)
+            continue
+        L.pop("compute_idle_since", None)
+        L.setdefault("idle_since", now)
+        idle = now - max(L["idle_since"], L.get("touched", 0))
+        limit = (cfg["yield_idle_min"] if flags[L["id"]]["yield"] else cfg["idle_release_min"]) * 60
+        if idle >= limit:
+            end_lease(T, L, "idle-reclaim", note="GPUs idle %s%s" % (
+                fmt_dur(idle), " while others waited" if flags[L["id"]]["yield"] else ""))
+
+
+def maybe_scan(cfg, force=False, quiet=True):
+    """Probe pool nodes if the last scan is old. Runs ssh outside the lock."""
+    st = load_state()
+    now = time.time()
+    interval = cfg["scan_interval_busy_s"] if waiting(st) else cfg["scan_interval_s"]
+    if not force and now - st.get("last_scan", 0) < interval:
+        return
+    with Txn(cfg) as T:  # claim the scan so concurrent callers don't all probe
+        if not force and T.now - T.st.get("last_scan", 0) < interval:
+            return
+        T.st["last_scan"] = T.now
+        nodes = {n for n in pool_nodes(cfg, T.st) if not node_block_reason(cfg, T.st, n)}
+        nodes |= {al["node"] for L in T.st["leases"].values() for al in L["alloc"]}
+    if not quiet:
+        print("probing %d nodes..." % len(nodes), file=sys.stderr)
+    probes = probe_many(nodes, cfg)
+    with Txn(cfg) as T:
+        apply_probes(T, probes)
+        schedule(T)
+
+
+# ---------------------------------------------------------------- commands
+def print_grant(L, cfg, as_json):
+    if as_json:
+        print(json.dumps({"lease": L["id"], "hosts": [host(a["node"], cfg) for a in L["alloc"]],
+                          "alloc": L["alloc"]}))
+        return
+    print("GRANTED %s%s" % (L["id"], "  [borrowed above fair share: release promptly when YIELD shows]"
+                            if L.get("borrow_at_grant") else ""))
+    for a in L["alloc"]:
+        print("  %s  GPUs %s" % (host(a["node"], cfg), gpu_str(a["gpus"])))
+    print("export GPOOL_LEASE=%s" % L["id"])
+    if len(L["alloc"]) == 1 and len(L["alloc"][0]["gpus"]) < gpn(cfg):
+        g = L["alloc"][0]["gpus"]
+        print("export HIP_VISIBLE_DEVICES=%s   # partial node: pass to docker with -e, never use other GPUs"
+              % ",".join(map(str, g)))
+        print("export GPOOL_PORT_BASE=%d       # use ports from here up to +999 to avoid clashes"
+              % (20000 + 1000 * g[0]))
+    print("No time limit. Auto-reclaimed after %dm with no GPU memory in use (`gpool touch` during CPU-only prep)."
+          % cfg["idle_release_min"])
+    if L.get("est_end"):
+        print("Estimate ends %s: no YIELD before then; time past it counts %gx in your GPU-hours "
+              "(extend: gpool touch %s -t 1h)." % (fmt_t(L["est_end"]), cfg["overrun_charge"], L["id"]))
+    print("release when done:  gpool release %s" % L["id"])
+
+
+def adopt_hint(nodes):
+    ns = ",".join(nodes)
+    return ("GPUs on %s are in use, but nobody registered them. If that is your run (or you know whose), "
+            "don't queue for it (busy GPUs are never granted): register it with "
+            "`gpool adopt --node %s -p \"<what runs>\"`" % (ns, ns))
+
+
+def cmd_acquire(a):
+    cfg = load_cfg()
+    G = gpn(cfg)
+    if a.gpus < 1 or a.gpus > G:
+        die("--gpus must be 1..%d (per node)" % G)
+    if a.nodes > 1 and a.gpus != G:
+        die("multi-node requests must take whole nodes (-g %d)" % G)
+    est = parse_dur(a.time) if a.time else None
+    if a.nodes > 1 and not (est and est <= cfg["est_max_h"] * 3600):
+        die("multi-node requests need -t <rough run time>, at most %gh: nodes are held for a waiting request\n"
+            "by the -t of the leases on them. Extend a running lease with `gpool touch <LEASE> -t 2h`."
+            % cfg["est_max_h"])
+    announced = (a.announced or "").strip()
+    if a.priority == "p0" and len(announced) < 8:
+        die("P0 jumps the whole queue, so it must be announced to everyone in the\n"
+            "\"MLSE Performance Optimization Team\" group first. Post it there (what, why it is urgent, how many GPUs, how long), then pass\n"
+            "  --announced \"MLSE Perf Opt Team <date time>: <what you posted>\"\n"
+            "Agents: never pick p0 yourself; only when your human asks for it and confirms the MLSE post.")
+    want = [short_node(x, cfg) for x in (a.node or "").split(",") if x.strip()]
+    if want:
+        holds = maybe_refresh_holds(cfg)
+        with Txn(cfg) as T:
+            schedule(T, holds)
+            for n in want:
+                why = node_block_reason(cfg, T.st, n) if n in pool_nodes(cfg, T.st) else "nohold"
+                if why:
+                    die("node %s is not available in the pool (%s); see gpool status" % (n, why))
+    if want and len(want) < a.nodes:
+        die("--node lists %d node(s) but -n is %d" % (len(want), a.nodes))
+    deadline = time.time() + (parse_dur(a.timeout) if a.wait else 0)
+    rid = "R" + uuid.uuid4().hex[:6]
+    user = me()
+    R = {"id": rid, "user": user, "who": who(), "n": a.nodes, "g": a.gpus, "est": est,
+         "purpose": a.purpose, "prio": a.priority, "want": want, "ts": None, "hb": None, "lease": None}
+    if a.priority == "p0":
+        R["announced"] = announced
+    announced = False
+    try:
+        while True:
+            maybe_scan(cfg)
+            holds = maybe_refresh_holds(cfg)
+            pos = ahead = 0
+            with Txn(cfg) as T:
+                q = T.st["queue"]
+                sup = T.st.get("superseded", {}).get(rid)
+                if sup:
+                    print("NOT GRANTED: request %s was dropped because its GPUs are now adopted as lease %s "
+                          "(see `gpool mine`); nothing to wait for." % (rid, sup["lease"]))
+                    return 2
+                if rid not in q:
+                    R["ts"] = R["ts"] or T.now
+                    R["hb"] = T.now
+                    q[rid] = R
+                    T.ev("request", req=rid, user=user, who=R["who"], n=a.nodes, g=a.gpus,
+                         est_h=round(est / 3600, 2) if est else None, purpose=a.purpose,
+                         prio=a.priority, want=want, announced=R.get("announced"))
+                else:
+                    q[rid]["hb"] = T.now
+                schedule(T, holds)
+                cur = T.st["queue"].get(rid)
+                L = T.st["leases"].get(cur["lease"]) if cur and cur.get("lease") else None
+                blocked = user in blocked_users(cfg, T.st, T.now)
+                own = untracked(T.st, T.now, want)
+                if L is None:
+                    order = queue_order(cfg, T.st, T.now)
+                    ids = [x["id"] for x in order]
+                    pos = ids.index(rid) + 1 if rid in ids else 0
+                    ahead = pos - 1 if pos else 0
+                    if not a.wait or time.time() >= deadline:
+                        T.st["queue"].pop(rid, None)
+                        T.ev("dequeue", req=rid, user=user, note="timeout" if a.wait else "no wait")
+            if L is not None:
+                # verify the GPUs really are idle before handing them out
+                probes = {} if a.no_check else probe_many([al["node"] for al in L["alloc"]], cfg)
+                with Txn(cfg) as T:
+                    L2 = T.st["leases"].get(L["id"])
+                    if L2 is None:
+                        continue  # reclaimed meanwhile; retry
+                    bad = [al["node"] for al in L2["alloc"] if al["node"] in probes and
+                           (probes[al["node"]] is None or busy_gpus(probes[al["node"]], al["gpus"], cfg))]
+                    if bad:
+                        end_lease(T, L2, "rollback-busy")
+                        apply_probes(T, {n: probes[n] for n in bad})
+                        schedule(T)
+                        continue
+                    L2["picked"] = True
+                    T.st["queue"].pop(rid, None)
+                    T.ev("start", lease=L2["id"], user=user)
+                print_grant(L2, cfg, a.json)
+                return 0
+            if not a.wait or time.time() >= deadline:
+                msg = "NOT GRANTED: %d x %d GPU not available now" % (a.nodes, a.gpus)
+                if blocked:
+                    msg += " — you are ignoring a YIELD on a borrowed lease; release it first (gpool mine)"
+                elif own:
+                    msg += " — " + adopt_hint(own)
+                elif pos:
+                    msg += " (you would be #%d in queue, %d request(s) ahead)" % (pos, ahead)
+                print(msg + ". Use --wait (in background) to queue, or see `gpool status`.")
+                return 2
+            if not announced:
+                print("queued %s as #%d; waiting (Ctrl-C to cancel)..." % (rid, pos), flush=True)
+                if own:
+                    print("note: " + adopt_hint(own), flush=True)
+                announced = True
+            time.sleep(15)
+    except KeyboardInterrupt:
+        with Txn(cfg) as T:
+            R2 = T.st["queue"].pop(rid, None)
+            if R2 and R2.get("lease") and R2["lease"] in T.st["leases"] \
+                    and not T.st["leases"][R2["lease"]].get("picked"):
+                end_lease(T, T.st["leases"][R2["lease"]], "abandoned")
+            T.ev("dequeue", req=rid, user=user, note="cancelled")
+        print("cancelled")
+        return 130
+
+def untracked(st, now, nodes):
+    """Nodes among `nodes` with GPUs marked busy-not-leased (in use, nobody registered them)."""
+    return [n for n in nodes if marked(st, n, now)]
+
+
+def cmd_adopt(a):
+    """Register work that already runs on pool GPUs without a lease, as the caller's lease.
+
+    acquire can never grant GPUs that hold memory, so a run started before its lease
+    would wait forever for its own GPUs. Anyone may adopt busy GPUs nobody registered
+    (their own run, or one they register for a colleague): adopt takes exactly the busy,
+    unleased GPUs and makes them a lease at once, no queue. The run is never touched.
+    """
+    cfg = load_cfg()
+    user = me()
+    want = [short_node(x, cfg) for x in (a.node or "").split(",") if x.strip()]
+    if not want:
+        die("give the node(s) your run is on: --node g34[,g42]")
+    pick = None
+    if a.gpus:
+        try:
+            pick = {int(x) for x in a.gpus.split(",") if x.strip()}
+        except ValueError:
+            die("--gpus takes GPU ids, e.g. 0,1,2,3")
+    holds = maybe_refresh_holds(cfg, force=True)
+    with Txn(cfg) as T:
+        schedule(T, holds)
+        for n in want:
+            why = node_block_reason(cfg, T.st, n) if n in pool_nodes(cfg, T.st) else "nohold"
+            if why:
+                die("%s is not handed out by the pool (%s): nothing to adopt there" % (n, why))
+    probes = probe_many(want, cfg)
+    with Txn(cfg) as T:
+        leased = {(al["node"], g) for L in T.st["leases"].values() for al in L["alloc"] for g in al["gpus"]}
+        alloc = []
+        for n in want:
+            pr = probes.get(n)
+            if pr is None:
+                die("could not probe %s (ssh/amd-smi failed); try again" % host(n, cfg))
+            busy = {g for g in busy_gpus(pr, range(gpn(cfg)), cfg) if (n, g) not in leased}
+            gs = busy if pick is None else pick
+            if pick is not None and pick - busy:
+                die("%s GPU %s: not in use, or already leased; adopt only takes GPUs your run occupies "
+                    "(busy & unleased now: %s)" % (n, gpu_str(pick - busy), gpu_str(busy) or "none"))
+            if not gs:
+                die("%s has no busy, unleased GPUs; nothing to adopt (use `gpool acquire`)" % n)
+            alloc.append({"node": n, "gpus": sorted(gs)})
+        S, _, _ = fair_share(cfg, T.st, T.now)
+        ngpu = sum(len(al["gpus"]) for al in alloc)
+        borrow = held_by_user(T.st).get(user, 0) + ngpu > S + 1e-9
+        lid = "L" + uuid.uuid4().hex[:6]
+        L = {"id": lid, "user": user, "who": who(), "alloc": alloc, "gpus": ngpu, "purpose": a.purpose,
+             "prio": "normal", "start": T.now, "req": None, "picked": True, "borrow_at_grant": borrow,
+             "adopted": True, "last_probe": T.now}
+        if a.time:
+            L["est_end"] = T.now + parse_dur(a.time)
+        T.st["leases"][lid] = L
+        for al in alloc:
+            m = T.st["marks"].get(al["node"])
+            if m:
+                m["gpus"] = [g for g in m["gpus"] if g not in al["gpus"]]
+                m["info"] = re.sub(r"on GPU [0-9]+(?:[,-][0-9]+)*", "on GPU " + gpu_str(m["gpus"]), m.get("info", ""), count=1)
+                if not m["gpus"]:
+                    T.st["marks"].pop(al["node"])
+        T.ev("adopt", lease=lid, user=user, who=L["who"], alloc=alloc, gpus=ngpu, purpose=a.purpose,
+             borrowed=borrow, note="run already on these GPUs without a lease; registered without queueing")
+        # the adopter's own requests for these nodes can never be granted while the run is up: drop them
+        for R in list(T.st["queue"].values()):
+            if R["user"] == user and not R.get("lease") and R.get("want") and set(R["want"]) <= set(want):
+                T.st["queue"].pop(R["id"])
+                T.st.setdefault("superseded", {})[R["id"]] = {"lease": lid, "ts": T.now}
+                T.ev("dequeue", req=R["id"], user=user, note="superseded by adopt %s" % lid)
+        schedule(T)
+    if a.json:
+        print_grant(L, cfg, True)
+        return 0
+    print("ADOPTED %s%s" % (lid, "  [above fair share: release promptly when YIELD shows]" if borrow else ""))
+    for al in alloc:
+        print("  %s  GPUs %s" % (host(al["node"], cfg), gpu_str(al["gpus"])))
+    print("export GPOOL_LEASE=%s" % lid)
+    print("The run keeps going; it is now on the ledger. When it ends: stop its containers, then\n"
+          "  gpool release %s --note \"<result>\"\n(auto-reclaimed %dm after its GPUs hold no memory.)"
+          % (lid, cfg["idle_release_min"]))
+    return 0
+
+
+def resolve_leases(T, ids):
+    out = []
+    for i in ids:
+        L = T.st["leases"].get(i)
+        if L is None:
+            die("no such lease %s (see gpool mine)" % i)
+        if L["user"] != me():
+            die("lease %s belongs to %s; use `gpool admin kick` if it really must go" % (i, L["user"]))
+        out.append(L)
+    return out
+
+
+def cmd_release(a):
+    cfg = load_cfg()
+    st = load_state()
+    ids = list(a.lease)
+    if a.all_mine:
+        ids = [L["id"] for L in st["leases"].values() if L["user"] == me()]
+    if not ids:
+        die("give lease id(s), or --all-mine")
+    if not a.force:
+        todo = {}
+        for i in ids:
+            L = st["leases"].get(i)
+            if L:
+                for al in L["alloc"]:
+                    todo.setdefault(al["node"], set()).update(al["gpus"])
+        probes = probe_many(todo, cfg)
+        busy = []
+        for n, gs in todo.items():
+            pr = probes.get(n)
+            if pr is None:
+                print("warning: could not probe %s; releasing anyway" % host(n, cfg))
+                continue
+            b = busy_gpus(pr, gs, cfg)
+            if b:
+                busy.append("%s GPUs %s (%s)" % (host(n, cfg), gpu_str(b),
+                                                  ", ".join("%dGB" % (pr[g][0] // 1024) for g in b)))
+        if busy:
+            print("REFUSED: your leased GPUs still hold memory:\n  " + "\n  ".join(busy) +
+                  "\nStop your processes/containers on them first (docker stop/rm, kill), "
+                  "then release again. Use --force only if that memory is not yours.")
+            return 3
+    with Txn(cfg) as T:
+        for L in resolve_leases(T, ids):
+            end_lease(T, L, "release", note=a.note or "")
+            print("released %s (%s, held %s)" % (L["id"], where(L["alloc"]), fmt_dur(T.now - L["start"])))
+        schedule(T)
+    return 0
+
+
+def cmd_touch(a):
+    cfg = load_cfg()
+    with Txn(cfg) as T:
+        L = resolve_leases(T, [a.lease])[0]
+        L["touched"] = T.now
+        if a.time:
+            est = parse_dur(a.time)
+            if len(L["alloc"]) > 1 and est > cfg["est_max_h"] * 3600:
+                die("multi-node -t is at most %gh from now; touch again later to extend" % cfg["est_max_h"])
+            L["est_end"] = T.now + est
+        T.ev("touch", lease=L["id"], user=L["user"], note=a.note or "",
+             **({"est_h": round(est / 3600, 2)} if a.time else {}))
+        schedule(T)
+        fl = lease_flags(cfg, T.st, T.now).get(L["id"], {})
+    msg = "touched %s: idle clock reset (reclaimed after %dm with no GPU memory in use)" % (
+        L["id"], cfg["idle_release_min"])
+    if a.time:
+        msg += "; estimate now ends %s" % fmt_t(L["est_end"])
+    if fl.get("yield"):
+        msg += "\nNOTE: this lease is borrowed and others are waiting (YIELD) — release it after the current step."
+    print(msg)
+    return 0
+
+
+def lease_tags(L, f, cfg, now, long=False):
+    tags = []
+    if f["borrowed"]:
+        tags.append("borrowed")
+    if f["yield"]:
+        tags.append("YIELD: others are waiting — release after the current step" if long else "YIELD")
+    if L.get("yield_ignored"):
+        tags.append("YIELD IGNORED >%dm" % cfg["yield_max_min"])
+    if f["idle_s"] >= 60:
+        tags.append(("GPUs idle %s, auto-release at %dm" % (fmt_dur(f["idle_s"]), cfg["idle_release_min"]))
+                    if long else "idle %s" % fmt_dur(f["idle_s"]))
+    if f["stale"]:
+        tags.append("memory held, no compute >%dh — stale?" % cfg["stale_compute_h"])
+    if L.get("est_end") and now > L["est_end"]:
+        tags.append("past estimate by %s" % fmt_dur(now - L["est_end"]))
+    return tags
+
+
+def cmd_status(a, only_mine=False):
+    cfg = load_cfg()
+    maybe_scan(cfg, force=getattr(a, "scan", False), quiet=False)
+    holds = maybe_refresh_holds(cfg, force=getattr(a, "refresh", False))
+    with Txn(cfg) as T:
+        schedule(T, holds)
+        st, now = T.st, T.now
+        flags = lease_flags(cfg, st, now)
+        S, nusers, cap = fair_share(cfg, st, now)
+        free = free_map(cfg, st, now)
+        order = queue_order(cfg, st, now)
+        blocked_u = blocked_users(cfg, st, now)
+    if getattr(a, "json", False):
+        print(json.dumps({"now": now, "capacity": cap, "fair_share": S,
+                          "free": {n: sorted(s) for n, s in free.items()},
+                          "leases": st["leases"], "flags": flags,
+                          "queue": st["queue"], "marks": st["marks"], "reservation": st.get("resv")}, indent=1))
+        return 0
+    u = me()
+    resv = st.get("resv") or {}
+
+    def resv_note(R):
+        if resv.get("req") != R["id"]:
+            return ""
+        return "  [next: holds %s, expected free %s]" % (",".join(resv["nodes"]), fmt_t(max(now, resv["until"])))
+    if only_mine:
+        mine = [L for L in st["leases"].values() if L["user"] == u]
+        if not mine:
+            print("you (%s) hold no leases." % u)
+        for L in sorted(mine, key=lambda x: x["start"]):
+            tags = lease_tags(L, flags[L["id"]], cfg, now, long=True)
+            gone = [al["node"] for al in L["alloc"] if node_block_reason(cfg, st, al["node"]) in ("nohold", "shared")]
+            if gone:
+                tags.append("node %s no longer held by the team — wrap up and release" % ",".join(gone))
+            print("%s  %s  held %s  by %s  \"%s\"%s" % (
+                L["id"], ", ".join("%s:%s" % (host(x["node"], cfg), gpu_str(x["gpus"])) for x in L["alloc"]),
+                fmt_dur(now - L["start"]), L["who"], L["purpose"],
+                ("\n    [" + "; ".join(tags) + "]") if tags else ""))
+        for i, R in enumerate(order):
+            if R["user"] == u:
+                print("waiting %s: %dx%d GPU, #%d in queue, queued %s ago \"%s\"%s" % (
+                    R["id"], R["n"], R["g"], i + 1, fmt_dur(now - R["ts"]), R["purpose"], resv_note(R)))
+        if u in blocked_u:
+            print("BLOCKED: you ignored a YIELD for >%dm; release the borrowed lease before getting new GPUs."
+                  % cfg["yield_max_min"])
+        return 0
+
+    nfree = sum(len(s) for s in free.values())
+    print("gpool %s   %s   (last probe %s ago)" % (POOL_DIR, fmt_t(now), fmt_dur(now - st.get("last_scan", 0))))
+    print("capacity %d GPUs · free %d · active users %d · fair share %.0f GPUs/user · waiting %d"
+          % (cap, nfree, nusers, S, len(order)))
+    print()
+    print("%-5s %-13s %-13s %-5s %s" % ("NODE", "HOLD", "HOLD ENDS", "GPUs", "STATUS"))
+    h = st.get("holds") or {}
+    hn = h.get("nodes", {}) if h else {}
+    by_node = {}
+    for L in st["leases"].values():
+        for al in L["alloc"]:
+            by_node.setdefault(al["node"], []).append((al["gpus"], L))
+    for n in pool_nodes(cfg, st):
+        meta = cfg["nodes"].get(n) or {}
+        hi = hn.get(n)
+        hold = hi["user"] if hi else ("?" if not h else "-")
+        ends = (fmt_t(hi["end"]) + ("+" if hi["succ"] else "!")) if hi and hi["end"] else ""
+        block = node_block_reason(cfg, st, n)
+        rows = []
+        for gpus, L in sorted(by_node.get(n, []), key=lambda x: x[0]):
+            tags = lease_tags(L, flags[L["id"]], cfg, now)
+            rows.append((gpu_str(gpus), "%s %-12s held %-6s \"%s\"%s" % (
+                L["id"], L["user"], fmt_dur(now - L["start"]),
+                ("[P0] " if L.get("prio") == "p0" else "") + L["purpose"][:50],
+                ("  [" + ", ".join(tags) + "]") if tags else "")))
+        m = st["marks"].get(n)
+        if m and m["until"] > now:
+            rows.append((gpu_str(m["gpus"]), "busy, not leased (%s; seen %s)%s" % (
+                m["info"], fmt_t(m["seen"]),
+                ("  [whose run? they register it: `gpool adopt --node %s`]" % n) if not block else "")))
+        if block:
+            rows.insert(0, ("", {"nohold": "NOT HELD by team any more — finish and release leases here",
+                                 "shared": "shared with a non-team Slurm job — not handed out",
+                                 "reserved": "reserved: " + meta.get("note", ""),
+                                 "excluded": "excluded: " + meta.get("note", "")}.get(block, block)))
+        elif n in free and free[n]:
+            rows.append((gpu_str(free[n]), "free"))
+        for i, (g, s) in enumerate(rows or [("", "")]):
+            if i == 0:
+                print("%-5s %-13s %-13s %-5s %s" % (n, hold[:13], ends, g, s))
+            else:
+                print("%-5s %-13s %-13s %-5s %s" % ("", "", "", g, s))
+    p0w = [R for R in order if R["prio"] == "p0"]
+    if p0w:
+        print("\n*** P0 WAITING: every other grant is held back and borrowed leases must YIELD ***")
+        for R in p0w:
+            print("    %s %s %dx%d GPU \"%s\"  announced: %s" % (
+                R["id"], R["user"], R["n"], R["g"], R["purpose"][:50], R.get("announced", "")))
+    if order:
+        held = held_by_user(st)
+        print("\nQUEUE")
+        for i, R in enumerate(order):
+            print("  %d. %s %-12s %dx%d GPU  %-6s %-8s waiting %s  \"%s\"%s" % (
+                i + 1, R["id"], R["user"], R["n"], R["g"], R["prio"],
+                "aged" if aged(cfg, R, now) else "borrow" if is_borrow(R, held.get(R["user"], 0), S) else "in-share",
+                fmt_dur(now - R["ts"]), R["purpose"][:40],
+                "  [blocked: ignoring YIELD]" if R["user"] in blocked_u else resv_note(R)))
+    users = sorted(set(held_by_user(st)) | set(st["usage"]))
+    if users:
+        held = held_by_user(st)
+        print("\nUSER          held  borrowed  GPU·h charge (24h half-life; running leases up to their -t)")
+        for x in users:
+            b = sum(L["gpus"] for L in st["leases"].values() if L["user"] == x and flags[L["id"]]["borrowed"])
+            print("%-12s %5d %9d  %8.1f" % (x, held.get(x, 0), b, charge(cfg, st, x, now)))
+    print("\nHOLD ENDS: '+' successor queued, '!' no successor — node drops out when that job ends")
+    return 0
+
+
+def cmd_scan(a):
+    cfg = load_cfg()
+    maybe_scan(cfg, force=True, quiet=False)
+    return cmd_status(argparse.Namespace())
+
+
+def cmd_log(a):
+    try:
+        with open(EVENTS_F) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return 0
+    evs = [json.loads(l) for l in lines if l.strip()]
+    if a.user:
+        evs = [e for e in evs if e.get("user") == a.user or e.get("by") == a.user]
+    if a.node:
+        nn = short_node(a.node, load_cfg())
+        evs = [e for e in evs if e.get("node") == nn or any(x.get("node") == nn for x in e.get("alloc", []))]
+    for e in evs[-a.n:]:
+        loc = where(e.get("alloc", [])) or e.get("node", "")
+        extra = []
+        for k in ("est_h", "held_h", "gpu_h", "over_h", "waited_s", "prio", "announced", "note"):
+            if e.get(k) not in (None, "", []):
+                extra.append("%s=%s" % (k, e[k]))
+        print("%s %-14s %-12s %-8s %-14s %s %s" % (
+            e["time"], e["ev"], e.get("user") or e.get("by"), e.get("lease") or e.get("req") or "",
+            loc, ("\"%s\"" % e["purpose"]) if e.get("purpose") else "", " ".join(extra)))
+    return 0
+
+
+def cmd_stats(a):
+    since = time.time() - parse_dur(a.since)
+    tot, cnt, idle, yig, wait, p0 = {}, {}, {}, {}, {}, {}
+    try:
+        with open(EVENTS_F) as f:
+            for l in f:
+                e = json.loads(l)
+                if e["ts"] < since:
+                    continue
+                u = e.get("user")
+                if e["ev"] in ("release", "idle-reclaim", "kick"):
+                    tot[u] = tot.get(u, 0) + e.get("gpu_h", 0)
+                    cnt[u] = cnt.get(u, 0) + 1
+                    if e["ev"] == "idle-reclaim":
+                        idle[u] = idle.get(u, 0) + 1
+                elif e["ev"] == "yield-ignored":
+                    yig[u] = yig.get(u, 0) + 1
+                elif e["ev"] == "grant":
+                    wait.setdefault(u, []).append(e.get("waited_s", 0))
+                    if e.get("prio") == "p0":
+                        p0[u] = p0.get(u, 0) + 1
+    except FileNotFoundError:
+        pass
+    print("since %s   (GPU·h counts finished leases, excluding idle tails)" % fmt_t(since))
+    print("USER          GPU·h  leases  forgot-to-release  ignored-YIELD  P0  median wait")
+    for u in sorted(set(tot) | set(wait), key=lambda x: -tot.get(x, 0)):
+        w = sorted(wait.get(u, [0]))
+        print("%-12s %7.1f %7d %18d %14d %3d  %s" % (u, tot.get(u, 0), cnt.get(u, 0), idle.get(u, 0),
+                                                    yig.get(u, 0), p0.get(u, 0), fmt_dur(w[len(w) // 2])))
+    return 0
+
+
+def cmd_admin(a):
+    with open(CFG_F) as f:
+        cfg_raw = json.load(f)
+    cfg = load_cfg()
+    nodes = [short_node(x, cfg) for x in (a.args or [])]
+    with Txn(cfg) as T:
+        if a.op in ("reserve", "exclude"):
+            for n in nodes:
+                cfg_raw["nodes"][n] = {"state": a.op + "d", "note": a.note or ""}
+        elif a.op == "activate":
+            for n in nodes:
+                cfg_raw["nodes"].pop(n, None)
+        elif a.op == "unmark":
+            for n in nodes:
+                T.st["marks"].pop(n, None)
+        elif a.op == "kick":
+            if not a.note:
+                die("kick needs --note explaining why")
+            for i in a.args:
+                L = T.st["leases"].get(i)
+                if not L:
+                    die("no lease %s" % i)
+                end_lease(T, L, "kick", note=a.note)
+        elif a.op == "team-add":
+            for u in a.args:
+                if u not in cfg_raw["team"]:
+                    cfg_raw["team"].append(u)
+        elif a.op == "team-remove":
+            cfg_raw["team"] = [u for u in cfg_raw["team"] if u not in a.args]
+        T.ev("admin", op=a.op, args=a.args, note=a.note or "")
+        if a.op not in ("unmark", "kick"):
+            write_json(CFG_F, cfg_raw)
+            T.cfg = load_cfg()
+        schedule(T, query_holds(T.cfg) if a.op.startswith("team") else None)
+    print("ok")
+    return 0
+
+# ---------------------------------------------------------------- self-update of the installed copies
+# The CLI, the Claude skill (symlink) and the hooks run straight from POOL_DIR, so they are always
+# current. install.sh also writes copies: the rule block in ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md,
+# the Cursor rule, the Codex/Cursor skill dirs. Each gpool call (and each prompt, via the hook) compares
+# the pool's version with the one recorded at install time and re-runs install.sh in the background
+# when they differ, so every user's agents pick up a skill change on their next use.
+SOURCES = ("install.sh", "skill/SKILL.md", "hooks/claude_hook.py")
+
+
+def pool_version(pool=POOL_DIR):
+    import hashlib
+    h = hashlib.sha1()
+    for f in SOURCES:
+        with open(os.path.join(pool, f), "rb") as fh:
+            h.update(fh.read())
+    return h.hexdigest()
+
+
+def autoupdate(pool=POOL_DIR):
+    if os.environ.get("GPOOL_NO_AUTOUPDATE") == "1":
+        return
+    home = os.path.expanduser("~")
+    sd = os.path.join(home, ".local", "state", "gpu-pool")
+    stamp = os.path.join(sd, "installed")
+    try:
+        with open(stamp) as f:
+            have = f.readline().strip()
+    except OSError:
+        # installed before stamps existed? (rule block present) -> update; never installed -> leave alone
+        marks = [os.path.join(home, ".claude", "CLAUDE.md"), os.path.join(home, ".codex", "AGENTS.md")]
+        if not any("gpu-pool:begin" in open(m, errors="ignore").read() for m in marks if os.path.exists(m)):
+            return
+        have = ""
+    if have == pool_version(pool):
+        return
+    os.makedirs(sd, exist_ok=True)
+    log = open(os.path.join(sd, "autoupdate.log"), "a")
+    log.write("%s update %s -> %s\n" % (time.strftime("%F %T"), have[:8] or "-", pool_version(pool)[:8]))
+    log.flush()
+    subprocess.Popen(["flock", "-n", os.path.join(sd, "update.lock"),
+                      "bash", os.path.join(pool, "install.sh"), "--auto"],
+                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="gpool", description="Team GPU pool on %s" % POOL_DIR)
+    sp = p.add_subparsers(dest="cmd")
+
+    s = sp.add_parser("status", help="pool overview (default)")
+    s.add_argument("--scan", action="store_true", help="probe all nodes over ssh now")
+    s.add_argument("--refresh", action="store_true", help="re-read squeue now")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    s = sp.add_parser("mine", help="your leases (with YIELD / idle flags) and waiting requests")
+    s.set_defaults(fn=lambda a: cmd_status(a, only_mine=True))
+
+    s = sp.add_parser("acquire", help="lease GPUs (no time limit; reclaimed when idle)")
+    s.add_argument("-g", "--gpus", type=int, default=8, help="GPUs per node (default 8 = whole node)")
+    s.add_argument("-n", "--nodes", type=int, default=1, help="number of nodes (default 1)")
+    s.add_argument("-p", "--purpose", required=True, help="what the test is, shown to everyone")
+    s.add_argument("-t", "--time", help="rough run time, e.g. 40m; required for multi-node (at most %gh). "
+                                        "No YIELD within it, time past it counts %gx, and a -t that ends "
+                                        "in time may use GPUs held for a waiting request"
+                                        % (DEFAULTS["est_max_h"], DEFAULTS["overrun_charge"]))
+    s.add_argument("--node", help="only these node(s), e.g. g08 or g08,g24")
+    s.add_argument("--priority", choices=list(PRIO), default="normal",
+                   help="p0 = emergency: jumps the whole queue; needs --announced (posted in the MLSE Performance Optimization Team group first)")
+    s.add_argument("--announced", help="p0 only: when/what you posted in MLSE Performance Optimization Team, e.g. \"MLSE Perf Opt Team 11-24 15:00: ...\"")
+    s.add_argument("--wait", action="store_true", help="queue and block until granted")
+    s.add_argument("--timeout", default="4h", help="give up waiting after this long (default 4h)")
+    s.add_argument("--no-check", action="store_true", help="skip the idle-GPU probe")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_acquire)
+
+    s = sp.add_parser("adopt", help="register a run already on pool GPUs without a lease, as a lease")
+    s.add_argument("--node", required=True, help="node(s) the run is on, e.g. g34 or g34,g42")
+    s.add_argument("-p", "--purpose", required=True, help="what is running, shown to everyone")
+    s.add_argument("--gpus", help="only these GPU ids (default: every busy, unleased GPU on the node)")
+    s.add_argument("-t", "--time", help="optional rough estimate of the remaining time")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_adopt)
+
+    s = sp.add_parser("release", help="return leased GPUs to the pool")
+    s.add_argument("lease", nargs="*")
+    s.add_argument("--all-mine", action="store_true", help="release every lease of your user (all your agents!)")
+    s.add_argument("--note", help="result / remark for the log")
+    s.add_argument("--force", action="store_true", help="skip the 'GPU memory still in use' check")
+    s.set_defaults(fn=cmd_release)
+
+    for name in ("touch", "renew"):
+        s = sp.add_parser(name, help="reset a lease's idle clock (CPU-only phase coming)"
+                          if name == "touch" else argparse.SUPPRESS)
+        s.add_argument("lease")
+        s.add_argument("-t", "--time", help="new rough estimate, from now (multi-node: at most %gh)"
+                                            % DEFAULTS["est_max_h"])
+        s.add_argument("--note")
+        s.set_defaults(fn=cmd_touch)
+
+    s = sp.add_parser("scan", help="probe all nodes now, then show status")
+    s.set_defaults(fn=cmd_scan)
+
+    s = sp.add_parser("log", help="event history")
+    s.add_argument("-n", type=int, default=40)
+    s.add_argument("--user")
+    s.add_argument("--node")
+    s.set_defaults(fn=cmd_log)
+
+    s = sp.add_parser("stats", help="per-user GPU-hours, forgotten releases, ignored YIELDs")
+    s.add_argument("--since", default="7d")
+    s.set_defaults(fn=cmd_stats)
+
+    s = sp.add_parser("admin", help="reserve/exclude/activate/unmark NODE... [--note], "
+                                    "kick LEASE... --note, team-add/team-remove SLURMUSER...")
+    s.add_argument("op", choices=["reserve", "exclude", "activate", "unmark", "kick", "team-add", "team-remove"])
+    s.add_argument("args", nargs="*")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_admin)
+
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    a = p.parse_args()
+    if not a.cmd:
+        a = p.parse_args(["status"])
+    try:
+        autoupdate()
+    except Exception:
+        pass
+    os.umask(0)
+    sys.exit(a.fn(a) or 0)
+
+
+if __name__ == "__main__":
+    main()
